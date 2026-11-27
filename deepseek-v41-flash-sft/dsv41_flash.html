@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="An SFT example for DeepSeek-V4.1-Flash, from DeepSeek-ViT and the MLP projector through the Causal Encoder-Decoder to the next-token prediction loss.">
+<title>DeepSeek-V4.1-Flash · SFT forward pass</title>
+<style>
+:root{color-scheme:light;--paper:#f6f6ef;--ink:#192e2c;--muted:#4d605a;--rule:#c6d0c6;--blue:#21598b;--green:#146352;--mono:"IBM Plex Mono",Menlo,Consolas,monospace}
+*{box-sizing:border-box} body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.5 "Source Sans 3",-apple-system,BlinkMacSystemFont,"Helvetica Neue",Arial,sans-serif}
+main{max-width:1240px;margin:auto;padding:38px clamp(16px,4vw,60px) 34px}
+header{border-top:3px solid var(--ink);padding:22px 0 24px}.model{font:600 .85rem var(--mono);color:var(--green);letter-spacing:.04em}
+h1,h2,h3,p,figure{margin:0}h1,h2{font-family:"Source Serif 4","Iowan Old Style",Georgia,serif;font-weight:500}
+h1{font-size:clamp(2.5rem,5vw,4.6rem);letter-spacing:-.05em;line-height:1.02;margin:9px 0 13px}header p{max-width:810px;font-size:clamp(1rem,1.5vw,1.18rem);color:var(--muted)}
+.layout{display:grid;grid-template-columns:minmax(0,1.9fr) minmax(280px,1fr);gap:clamp(18px,3.7vw,50px);align-items:start}
+figure{border:1px solid var(--rule);border-radius:7px;background:#fffefa;overflow:hidden}
+figcaption{padding:15px 20px 11px;display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap;border-bottom:1px solid #dde2d9}
+figcaption strong{font-size:1.02rem}.legend{display:flex;gap:14px;font-size:.76rem;color:var(--muted)}.legend span{display:inline-flex;align-items:center;gap:6px}.swatch{display:inline-block;width:20px;border-top:3px solid var(--blue)}.swatch.kv{border-color:var(--green);border-top-style:dashed}
+svg{display:block;width:100%;height:auto}.band{fill:#f4f8fb;stroke:#bbcfde}.token{fill:#f5f4ec;stroke:#d5d4c1}.memory{fill:#e7f3ec;stroke:#9ac8b1}
+.vision{fill:#f4eff9;stroke:#c7b6da}svg .vision-label{fill:#584370}
+.flow,.bus{fill:none;stroke-linejoin:round;stroke-linecap:round;stroke-width:2.3}.flow{stroke:var(--blue);marker-end:url(#arrow)}.bus{stroke:var(--green);stroke-dasharray:5 4;marker-end:url(#kv-arrow)}
+svg text{fill:var(--ink);font-family:"Source Sans 3",Arial,sans-serif}.label{font-weight:700;font-size:17px}.shape{font:14px var(--mono);fill:#274d60}.small{font-size:13px;fill:var(--muted)}.memorytext{fill:#165c49}.number{font:12px var(--mono);fill:#57716d}
+aside{display:grid;gap:23px}h2{font-size:1.6rem;letter-spacing:-.03em;line-height:1.15;margin:0 0 12px}aside section{border-top:1px solid var(--rule);padding-top:14px}dl{margin:0}dl div{display:flex;gap:12px;align-items:baseline;margin-bottom:4px}dt{font:bold 1rem var(--mono);min-width:1.4rem}dd{margin:0;color:var(--muted);font-size:.94rem}
+.note,aside p{font-size:.9rem;line-height:1.45;color:var(--muted)}.note{margin-top:8px}h3{font-size:.93rem;line-height:1.3;margin:14px 0 6px}h3 span{font-weight:400;color:var(--muted)}
+.tiles{display:grid;grid-template-columns:repeat(10,1fr);gap:3px;list-style:none;margin:0;padding:0}.tiles li{font:500 .7rem/1.8 var(--mono);text-align:center;border:1px solid #d0d9ce;border-radius:3px;background:#f0f3ec;color:#30473c}
+.tiles .full{color:white;background:#166754;border-color:#166754;font-weight:700}.tiles .reindex{background:#dceaf7;border-color:#6795b7;color:#0c4674;font-weight:700}.tiles .local{background:transparent;border:1px dashed #8a958a}
+.key{display:flex;flex-wrap:wrap;gap:4px 12px;margin:9px 0 12px;font-size:.78rem}.key i{display:inline-block;height:10px;width:10px;margin-right:4px;border-radius:2px}.f{background:#166754}.r{background:#dceaf7;border:1px solid #6795b7}.u{background:#f0f3ec;border:1px solid #becbbb}.l{border:1px dashed #899589}
+.block-details{margin-top:24px;border-top:1px solid var(--rule);padding-top:16px}
+.block-details p{color:var(--muted)}.block-details table{width:100%;border-collapse:collapse;margin-top:12px;font-size:.94rem}
+.block-details th,.block-details td{padding:8px clamp(5px,1vw,14px);text-align:left;vertical-align:top;border-bottom:1px solid var(--rule)}
+.block-details thead{background:#e7f3ec}.block-details tbody th{font-weight:500}
+.block-details pre{overflow-x:auto;padding:14px;background:#f4f8fb;border:1px solid var(--rule);border-radius:6px;font: .85rem/1.55 var(--mono)}
+.sources{display:flex;gap:8px 20px;flex-wrap:wrap;align-items:baseline;margin-top:20px;padding-top:14px;border-top:1px solid var(--rule);font-size:.83rem}.sources strong{font-weight:650}
+a{color:#165748;text-underline-offset:3px}a:focus-visible{outline:2px solid var(--blue);outline-offset:3px}
+@media(max-width:780px){.layout{grid-template-columns:1fr}main{max-width:700px}aside{grid-template-columns:1fr 1fr}aside section:last-child{grid-column:1/-1}}
+@media(max-width:520px){main{padding:16px 10px 25px}header{padding:16px 5px}aside{grid-template-columns:1fr;padding:0 6px;gap:16px}figcaption{padding:10px} .viewport{overflow-x:auto}.viewport svg{min-width:500px}.sources{margin-left:5px}}
+@media print{body{background:white}main{max-width:none;padding:0}header{padding:8px 0}h1{font-size:28pt}.layout{display:block}figure{break-inside:avoid;max-width:145mm;margin:auto}aside{margin-top:8mm;display:block}.sources{break-inside:avoid}a{color:inherit}}
+</style>
+</head>
+<body><main>
+<header><div class="model">DeepSeek-V4.1-Flash</div><h1>The SFT forward pass</h1>
+<p>DeepSeek-ViT encodes each image. The MLP projector maps its features to the width of the text embeddings. The Causal Encoder-Decoder (CED) processes the combined sequence through 20 encoder layers and 20 decoder layers.</p></header>
+<div class="layout">
+<figure><figcaption><strong>Vision and language forward pass</strong><div class="legend"><span><i class="swatch"></i>Forward pass</span><span><i class="swatch kv"></i>Shared global KV</span></div></figcaption>
+<div class="viewport" tabindex="0" role="region" aria-label="Scrollable tensor shape diagram">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 650 1081" role="img" aria-labelledby="figure-title figure-desc">
+<title id="figure-title">DeepSeek-V4.1-Flash vision encoder, Causal Encoder-Decoder, and SFT example</title>
+<desc id="figure-desc">DeepSeek-ViT applies 32 bidirectional Transformer blocks to image patches. The MLP projector uses 3 by 3 pixel-unshuffle. Its outputs fill the IMAGE positions before expansion to four residual streams. The causal encoder and decoder process the combined sequence. Decoder block 20 computes the main KV and indexer K shared by the decoder layers. The SFT example scores the next answer token.</desc>
+<defs>
+<marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="4" markerHeight="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#21598b"/></marker>
+<marker id="kv-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="4" markerHeight="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#146352"/></marker>
+</defs>
+<rect x="21" y="20" width="239" height="139" rx="6" class="token"/>
+<text x="36" y="48" class="label">Token embeddings</text>
+<text x="36" y="75" class="small">Prompt and reference answer</text>
+<text x="36" y="95" class="small">with expanded image spans.</text>
+<text x="36" y="121" class="shape">input_ids [b,s]</text>
+<text x="36" y="145" class="shape">embed → [b,s,5120]</text>
+<rect x="278" y="20" width="351" height="243" rx="6" class="vision"/>
+<text x="294" y="48" class="label vision-label">PatchEmbed</text><text x="611" y="48" text-anchor="end" class="number">PER IMAGE</text>
+<text x="294" y="76" class="small">Split into 14 × 14 RGB patches and project.</text>
+<text x="294" y="98" class="shape">[n,588] → [n,1024]</text>
+<path d="M294 112H613" stroke="#d6cbe2"/>
+<text x="294" y="137" class="label vision-label">DeepSeek-ViT · 32 blocks</text>
+<text x="294" y="159" class="small">Bidirectional attention over the image patches.</text>
+<text x="294" y="181" class="shape">[n,1024] → [n,1024] per block</text>
+<path d="M294 194H613" stroke="#d6cbe2"/>
+<text x="294" y="214" class="small">MLP projector (Aligner) · 3 × 3 pixel-unshuffle</text>
+<text x="294" y="235" class="small">w1: 9216 → 5120   ·   w2: 5120 → 5120</text>
+<text x="294" y="255" class="shape">[n_llm_h × n_llm_w,5120]</text>
+<path class="flow" d="M139 159 V278"/><path class="flow" d="M454 263 V278"/>
+<rect x="21" y="281" width="608" height="64" rx="6" class="token"/>
+<text x="37" y="307" class="label">merge_image_embeddings</text>
+<text x="37" y="332" class="shape">h [b,s,5120]</text>
+<g transform="translate(0 241)">
+<path class="flow" d="M196 104 V148"/><text x="212" y="130" class="small">Copy each embedding into four residual streams</text>
+<rect x="21" y="151" width="608" height="101" rx="6" class="band"/>
+<text x="38" y="181" class="label">Causal encoder</text><text x="610" y="181" text-anchor="end" class="number">BLOCKS 0–19</text>
+<text x="38" y="210" class="shape">[b,s,4,5120] → [b,s,4,5120] per block</text>
+<text x="38" y="236" class="small">Blocks 2, 8 and 14 each compute main KV with one entry per token pair.</text>
+<path class="flow" d="M196 252 V349"/><circle cx="196" cy="287" r="4" fill="#21598b"/>
+<path class="bus" d="M202 287 H460 V317"/><text x="208" y="275" class="small">Output of block 19</text>
+<text x="27" y="321" class="small">Residual continues</text>
+<rect x="354" y="320" width="275" height="183" rx="6" class="memory"/>
+<text x="370" y="347" class="label memorytext">Block 20 · Full Mode</text>
+<text x="370" y="372" class="small">hc_pre → attn_norm</text>
+<text x="370" y="395" class="shape">[b,s,5120]</text>
+<path d="M370 411H612" stroke="#b4d5c4"/>
+<text x="370" y="436" class="shape memorytext">main KV   [b,s,512]</text>
+<text x="370" y="459" class="shape memorytext">indexer K [b,s,128]</text>
+<text x="370" y="486" class="small">One main KV entry per position.</text>
+<rect x="21" y="352" width="283" height="214" rx="6" class="band"/>
+<text x="37" y="381" class="label">Decoder</text>
+<text x="37" y="407" class="shape">In/out [b,s,4,5120]</text>
+<text x="37" y="445" class="label">Block 20</text><text x="37" y="489" class="label">Block 21</text>
+<text x="62" y="515" class="small">⋮</text><text x="37" y="546" class="label">Block 39</text>
+<path d="M172 430V539" stroke="#9bb6cc" stroke-width="2"/>
+<circle cx="172" cy="440" r="4" fill="#21598b"/><circle cx="172" cy="484" r="4" fill="#21598b"/><circle cx="172" cy="540" r="4" fill="#21598b"/>
+<path class="bus" d="M354 440 H179"/><path class="bus" d="M331 440 V484 H179"/><path class="bus" d="M331 484 V540 H179"/>
+<text x="355" y="532" class="small">All 20 decoder blocks share main KV.</text><text x="355" y="553" class="small">Each computes its own query and SWA KV.</text>
+<path class="flow" d="M196 566 V594"/>
+<rect x="21" y="598" width="608" height="85" rx="6" class="band"/>
+<text x="37" y="628" class="label">hc_pre → norm</text><text x="322" y="628" class="label">ParallelHead (full_logits=True)</text>
+<text x="37" y="657" class="shape">[b,s,5120]</text><path class="flow" d="M225 651 H300"/><text x="322" y="657" class="shape">logits [b,s,129280]</text>
+<path class="flow" d="M196 683 V711"/>
+<rect x="21" y="715" width="608" height="102" rx="6" class="token"/>
+<text x="37" y="745" class="label">Next-token prediction loss · SFT example</text>
+<text x="37" y="773" class="shape">logits[:, :-1] [b,s−1,129280]  ·  input_ids[:, 1:] [b,s−1]</text>
+<text x="37" y="800" class="small">Average the negative log probability over the answer tokens.</text>
+</g></svg></div></figure>
+<aside>
+<section><h2>Reading the shapes</h2>
+<dl><div><dt>b</dt><dd>Batch size (<code>bsz</code>).</dd></div><div><dt>s</dt><dd>Sequence length (<code>seqlen</code>). In this SFT example it includes the prompt, expanded image spans, formatting tokens, and answer.</dd></div><div><dt>n</dt><dd>Patch count for one image, <code>n_vit_h × n_vit_w</code>.</dd></div><div><dt>4</dt><dd><code>hc_mult</code>, the number of residual streams per token. Each has width 5120.</dd></div></dl>
+<p class="note">The projector produces one vector per cell of its <code>n_llm_h × n_llm_w</code> grid. Shapes are logical, before sharding. Block IDs are zero-based. <a href="https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/inference/image_processor.py#L104">Image grid dimensions</a> · <a href="https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/inference/model.py#L882">Residual stream dimensions</a></p></section>
+<section><h2>A 4K screenshot in the prompt</h2>
+<p>A 3840 × 2160 screenshot fills <strong>968 consecutive positions</strong> in the sequence with 943 <code>IMAGE</code> positions (23 rows × 41), 23 <code>IMAGE_NEW_LINE</code> positions, one <code>IMAGE_START</code>, and one <code>IMAGE_END</code>. <a href="https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/inference/image_processor.py#L91">Image sizing and layout</a></p>
+<p class="note">Each image expands in place, so text can appear before it, after it, or on both sides. <a href="https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/encoding/README.md#openai-style-messages">Prompt format</a></p></section>
+<section><h2>Cross-Layer KV and Index Reuse</h2>
+<p>Compressed Sparse Attention 2 (CSA2) has three modes. <strong>Full Mode</strong> computes main KV, indexer K, and Top-K indices. <strong>Reindex Mode</strong> reuses main KV and indexer K, then computes new Top-K indices. <strong>Reuse Mode</strong> reuses main KV and the latest Top-K indices. Each layer computes its own sliding window attention (SWA) KV. <a href="https://arxiv.org/html/2609.19969v1#S2.SS3.SSS1">Report §2.3.1</a></p>
+<h3>Encoder <span>· 0–19</span></h3>
+<ol class="tiles" start="0" aria-label="Encoder attention mode by block">
+<li class="local" title="Block 0: Pure sliding window attention" aria-label="Block 0: Pure sliding window attention">0</li>
+<li class="local" title="Block 1: Pure sliding window attention" aria-label="Block 1: Pure sliding window attention">1</li>
+<li class="full" title="Block 2: Full Mode" aria-label="Block 2: Full Mode">2</li>
+<li class="reuse" title="Block 3: Reuse Mode" aria-label="Block 3: Reuse Mode">3</li>
+<li class="reuse" title="Block 4: Reuse Mode" aria-label="Block 4: Reuse Mode">4</li>
+<li class="reuse" title="Block 5: Reuse Mode" aria-label="Block 5: Reuse Mode">5</li>
+<li class="reuse" title="Block 6: Reuse Mode" aria-label="Block 6: Reuse Mode">6</li>
+<li class="reuse" title="Block 7: Reuse Mode" aria-label="Block 7: Reuse Mode">7</li>
+<li class="full" title="Block 8: Full Mode" aria-label="Block 8: Full Mode">8</li>
+<li class="reuse" title="Block 9: Reuse Mode" aria-label="Block 9: Reuse Mode">9</li>
+<li class="reuse" title="Block 10: Reuse Mode" aria-label="Block 10: Reuse Mode">10</li>
+<li class="reuse" title="Block 11: Reuse Mode" aria-label="Block 11: Reuse Mode">11</li>
+<li class="reuse" title="Block 12: Reuse Mode" aria-label="Block 12: Reuse Mode">12</li>
+<li class="reuse" title="Block 13: Reuse Mode" aria-label="Block 13: Reuse Mode">13</li>
+<li class="full" title="Block 14: Full Mode" aria-label="Block 14: Full Mode">14</li>
+<li class="reuse" title="Block 15: Reuse Mode" aria-label="Block 15: Reuse Mode">15</li>
+<li class="reuse" title="Block 16: Reuse Mode" aria-label="Block 16: Reuse Mode">16</li>
+<li class="reuse" title="Block 17: Reuse Mode" aria-label="Block 17: Reuse Mode">17</li>
+<li class="reuse" title="Block 18: Reuse Mode" aria-label="Block 18: Reuse Mode">18</li>
+<li class="reuse" title="Block 19: Reuse Mode" aria-label="Block 19: Reuse Mode">19</li>
+</ol>
+<h3>Decoder <span>· 20–39</span></h3>
+<ol class="tiles" start="20" aria-label="Decoder attention mode by block">
+<li class="full" title="Block 20: Full Mode" aria-label="Block 20: Full Mode">20</li>
+<li class="reuse" title="Block 21: Reuse Mode" aria-label="Block 21: Reuse Mode">21</li>
+<li class="reuse" title="Block 22: Reuse Mode" aria-label="Block 22: Reuse Mode">22</li>
+<li class="reuse" title="Block 23: Reuse Mode" aria-label="Block 23: Reuse Mode">23</li>
+<li class="reindex" title="Block 24: Reindex Mode" aria-label="Block 24: Reindex Mode">24</li>
+<li class="reuse" title="Block 25: Reuse Mode" aria-label="Block 25: Reuse Mode">25</li>
+<li class="reuse" title="Block 26: Reuse Mode" aria-label="Block 26: Reuse Mode">26</li>
+<li class="reuse" title="Block 27: Reuse Mode" aria-label="Block 27: Reuse Mode">27</li>
+<li class="reindex" title="Block 28: Reindex Mode" aria-label="Block 28: Reindex Mode">28</li>
+<li class="reuse" title="Block 29: Reuse Mode" aria-label="Block 29: Reuse Mode">29</li>
+<li class="reuse" title="Block 30: Reuse Mode" aria-label="Block 30: Reuse Mode">30</li>
+<li class="reuse" title="Block 31: Reuse Mode" aria-label="Block 31: Reuse Mode">31</li>
+<li class="reindex" title="Block 32: Reindex Mode" aria-label="Block 32: Reindex Mode">32</li>
+<li class="reuse" title="Block 33: Reuse Mode" aria-label="Block 33: Reuse Mode">33</li>
+<li class="reuse" title="Block 34: Reuse Mode" aria-label="Block 34: Reuse Mode">34</li>
+<li class="reuse" title="Block 35: Reuse Mode" aria-label="Block 35: Reuse Mode">35</li>
+<li class="reindex" title="Block 36: Reindex Mode" aria-label="Block 36: Reindex Mode">36</li>
+<li class="reuse" title="Block 37: Reuse Mode" aria-label="Block 37: Reuse Mode">37</li>
+<li class="reuse" title="Block 38: Reuse Mode" aria-label="Block 38: Reuse Mode">38</li>
+<li class="reuse" title="Block 39: Reuse Mode" aria-label="Block 39: Reuse Mode">39</li>
+</ol>
+<div class="key"><span><i class="l"></i>Pure sliding window attention</span><span><i class="f"></i>Full Mode</span><span><i class="r"></i>Reindex Mode</span><span><i class="u"></i>Reuse Mode</span></div>
+<p>Block 31 uses its own query, block 20’s main KV, and block 28’s Top-K indices. Each query can attend to up to 128 SWA positions and 512 causally visible main KV entries.</p></section>
+<section><h2>Training scope</h2>
+<p>The report describes supervised fine-tuning (SFT). The diagram uses an example loss mask that scores only answer tokens. The all-position shape uses <code>ParallelHead.forward</code> with <code>full_logits=True</code>. The released <code>Transformer.forward</code> uses the head’s default, which returns logits for the last position. <a href="https://arxiv.org/html/2609.19969v1#S5.SS1">Report §5.1</a> · <a href="https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/inference/model.py#L927">ParallelHead.forward</a></p>
+<p class="note">With Decoder SWA Bounded Replay, the decoder processes up to the last 128 prompt tokens during prefill while retaining global KV from the full prefix. DeepSeek also simulates this replay during post-training. <a href="https://arxiv.org/html/2609.19969v1#S3.SS2.SSS2">Report §3.2.2</a></p></section>
+</aside></div>
+<section class="block-details">
+<h2 id="causal-encoder-blocks">Causal encoder blocks</h2>
+<p>Blocks 0–19 each run <code>Attention</code> followed by <code>MoE</code>. Blocks 1 and 14 also run <code>Engram</code> before attention. The resulting five combinations appear below. <a href="https://arxiv.org/html/2609.19969v1#S4.SS2.SSS1">Report §4.2.1</a> · <a href="https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/inference/config.json#L42">engram_layer_ids</a></p>
+<table aria-labelledby="causal-encoder-blocks">
+<thead><tr><th scope="col">Attention behavior</th><th scope="col">Without Engram</th><th scope="col">With Engram</th></tr></thead>
+<tbody>
+<tr><th scope="row">Pure sliding window attention</th><td>Block 0</td><td>Block 1</td></tr>
+<tr><th scope="row">CSA2 · Full Mode</th><td>Blocks 2, 8</td><td>Block 14</td></tr>
+<tr><th scope="row">CSA2 · Reuse Mode</th><td>Blocks 3–7, 9–13, 15–19</td><td>None</td></tr>
+</tbody></table>
+</section>
+<section class="block-details">
+<h2 id="decoder-blocks">Decoder blocks</h2>
+<p>Blocks 20–39 use the same <code>Attention</code> and <code>MoE</code> order as the encoder. Each takes and returns <code>[b,s,4,5120]</code>. Block 20 computes the decoder’s shared main KV from block 19’s output. Every decoder block computes its own query and SWA KV. <a href="https://arxiv.org/html/2609.19969v1#S2.SS3.SSS1">Report §2.3.1</a> · <a href="https://arxiv.org/html/2609.19969v1#S2.SS3.SSS2">Hierarchical Sparse Indexer</a></p>
+<table aria-labelledby="decoder-blocks">
+<thead><tr><th scope="col">Attention behavior</th><th scope="col">Blocks</th><th scope="col">Top-K indices</th></tr></thead>
+<tbody>
+<tr><th scope="row">CSA2 · Full Mode</th><td>20</td><td>Scores all causally visible main KV positions, selects up to 512 per query, and builds the candidate pool.</td></tr>
+<tr><th scope="row">CSA2 · Reindex Mode</th><td>24, 28, 32, 36</td><td>Computes fresh Top-K indices from block 20’s candidate pool.</td></tr>
+<tr><th scope="row">CSA2 · Reuse Mode</th><td>21–23, 25–27, 29–31, 33–35, 37–39</td><td>Reuses the Top-K indices from the preceding Full Mode or Reindex Mode block.</td></tr>
+</tbody></table>
+</section>
+<section class="block-details">
+<h2 id="stream-mixing">Single-Pass mHC in encoder and decoder blocks</h2>
+<pre><code>hc_pre → attn_norm → attn → hc_post
+hc_pre → ffn_norm  → ffn  → hc_post</code></pre>
+<p>For each token, <code>hc_pre</code> uses <code>pre_mix</code> (<var>A</var><sub>ℓ−1</sub>) from the preceding sublayer to combine four residual streams into one input. The first attention layer starts with <code>make_identity_pre_mix</code>, which selects stream 0. In <code>hc_post</code>, <code>post</code> (<var>C</var><sub>ℓ</sub>) scales the sublayer output for each destination stream. <code>comb</code> mixes the previous residual streams. Its entry at source <var>i</var>, destination <var>j</var> corresponds to <var>B</var><sub>ℓ</sub>[j,i] in the paper. <a href="https://arxiv.org/html/2609.19969v1#S2.SS4.SSS1">Report §2.4.1, Eq. 6</a> · <a href="https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/inference/model.py#L1065">make_identity_pre_mix</a></p>
+<pre><code># Block methods, shown as PyTorch pseudocode.
+def hc_pre(self, x, pre_mix):
+    # x: [b,s,4,5120]   pre_mix: [b,s,4]
+    y = (x.float() * pre_mix.unsqueeze(-1)).sum(dim=2)
+    return y.to(x.dtype)                              # [b,s,5120]
+
+def hc_post(self, x, residual, post, comb):
+    # x: [b,s,5120] (sublayer output)   residual: [b,s,4,5120]
+    # post: [b,s,4]                      comb: [b,s,4,4]
+    y = (comb.unsqueeze(-1) * residual.unsqueeze(-2)).sum(dim=2)
+    y = y + x.unsqueeze(-2) * post.unsqueeze(-1)
+    return y.type_as(x)                               # [b,s,4,5120]</code></pre>
+<p><a href="https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/inference/model.py#L903">Block.forward</a></p>
+<p class="note">One Riemannian interpretation of mHC uses the Fisher information metric on the relative interior of the 4 × 4 Birkhoff polytope, where a small change of equal magnitude counts more for a smaller mixing weight. <a href="https://arxiv.org/pdf/1802.02628#page=5">Douik and Hassibi, Eq. 20</a></p></section>
+<footer class="sources"><strong>Sources</strong>
+<a href="https://arxiv.org/html/2609.19969v1#S2.SS1.SSS1">Multimodal architecture</a>
+<a href="https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/inference/vision.py#L78">Vision encoder and projector</a>
+<a href="https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/inference/model.py#L1127">merge_image_embeddings</a>
+<a href="https://arxiv.org/html/2609.19969v1#S2.SS2">CED architecture</a>
+<a href="https://arxiv.org/html/2609.19969v1#S4.SS2.SSS1">Block layout</a>
+<a href="https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/config.json">Released checkpoint configuration</a>
+<a href="https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/inference/config.json">Inference configuration</a>
+<a href="https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/inference/model.py#L665">Attention implementation</a>
+<a href="https://arxiv.org/html/2609.19969v1#S5.SS1">Post-training pipeline</a>
+</footer></main></body></html>
