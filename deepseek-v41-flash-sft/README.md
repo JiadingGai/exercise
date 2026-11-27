@@ -62,6 +62,19 @@ python -m reference.data --checkpoint "$CKPT" --split test_sft --limit 16 \
 
 The text format uses the released chat encoder with thinking disabled. Right truncation drops records without a surviving supervised next token. Supply custom pretokenized records as `{"input_ids":[1,5,8],"labels":[-100,-100,8]}`. Labels are unshifted. A resumed run checks the data hashes and continues at the next record. The dataset repeats in file order when the target step count exceeds one pass. For routing parity beyond the released 512-entry cutoff, also prepare a sequence longer than 512 tokens (longer than 1,024 to exceed Top-512 at ratio 2).
 
+### Train the tiny-model BPE tokenizer
+
+Install the [CPU dependencies](#run-on-cpu) and check out the upstream encoder as shown above. Run this command from the `deepseek-v41-flash-sft/` directory. It fits an 8,192-token byte-level BPE vocabulary on the full message text from the first 30,000 conversations in the pinned OpenBMB training split. [Original UltraChat dataset](https://huggingface.co/datasets/openbmb/UltraChat)
+
+```bash
+RAYON_NUM_THREADS=2 python -m reference.prepare_tiny_ultrachat \
+  --encoder work/DeepSeek-V4.1-Flash/encoding/encoding.py \
+  --tokenizer-only --vocab-size 8192 --tokenizer-train-rows 30000 \
+  --output runs/ultrachat-tokenizer-8192
+```
+
+The output directory contains `tokenizer.json` and a `manifest.json` with the source revision, vocabulary size, number of conversations, and first and last source IDs. Use a new output directory for each run. For offline training, add `--source-jsonl /path/to/train_0.jsonl` with an original UltraChat shard. If passing multiple shards, list them in the order to read them.
+
 ## H200 checkpoint validation
 
 Run the schema check on the downloaded snapshot first. It validates parameter names, storage formats, scale shapes and shard headers without loading full weight tensors. Capacity planning only needs `config.json`. Here, eight ranks illustrate a single-node allocation at CP=1. The expert-parallel degree must divide 384.
