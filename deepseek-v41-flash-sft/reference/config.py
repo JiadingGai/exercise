@@ -76,8 +76,21 @@ class ModelArgs:
     image_token_id: int = 127
 
     @classmethod
-    def tiny(cls):
-        return cls()
+    def tiny(cls, width=None):
+        width = cls.dim if width is None else width
+        if width < cls.dim or width % cls.dim:
+            raise ValueError(f"Tiny width must be a positive multiple of {cls.dim}")
+        scale = width // cls.dim
+        return cls(
+            dim=width,
+            moe_inter_dim=cls.moe_inter_dim * scale,
+            q_lora_rank=cls.q_lora_rank * scale,
+            head_dim=cls.head_dim * scale,
+            rope_head_dim=cls.rope_head_dim * scale,
+            o_lora_rank=cls.o_lora_rank * scale,
+            index_head_dim=cls.index_head_dim * scale,
+            engram_head_dim=cls.engram_head_dim * scale,
+        )
 
     @classmethod
     def from_hf(cls, config):

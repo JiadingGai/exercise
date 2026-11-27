@@ -75,6 +75,28 @@ RAYON_NUM_THREADS=2 python -m reference.prepare_tiny_ultrachat \
 
 The output directory contains `tokenizer.json` and a `manifest.json` with the source revision, vocabulary size, number of conversations, and first and last source IDs. Use a new output directory for each run. For offline training, add `--source-jsonl /path/to/train_0.jsonl` with an original UltraChat shard. If passing multiple shards, list them in the order to read them.
 
+### Run tiny SFT with the saved tokenizer
+
+Re-encode the original UltraChat conversations with the saved `tokenizer.json`. The token IDs in a prepared JSONL belong to the vocabulary used to create it. This command writes up to 512 tokens per conversation and selects 500,000 rows with supervised assistant tokens. Its manifest records the SHA-256 of the tokenizer it loaded.
+
+```bash
+python -m reference.prepare_tiny_ultrachat \
+  --encoder work/DeepSeek-V4.1-Flash/encoding/encoding.py \
+  --tokenizer runs/ultrachat-tokenizer-8192/tokenizer.json \
+  --limit 500000 --max-length 512 --output runs/ultrachat-500k-v8192
+```
+
+Use the newly prepared data for a fresh width-64 SFT run. Set the model vocabulary size to 8,192 to match the tokenizer. The trainer takes one optimizer step per conversation. The example runs one pass with checkpoint writes disabled.
+
+```bash
+OMP_NUM_THREADS=1 python -m reference.train \
+  --tiny --tiny-width 64 --tiny-vocab-size 8192 \
+  --data runs/ultrachat-500k-v8192/train.jsonl \
+  --device cpu --dtype bfloat16 --optimizer adamw --lr 0.001 \
+  --max-seq-len 512 --attention-query-chunk-size 128 \
+  --steps 500000 --save-every 0 --output runs/ultrachat-500k-sft-w64-v8192
+```
+
 ## H200 checkpoint validation
 
 Run the schema check on the downloaded snapshot first. It validates parameter names, storage formats, scale shapes and shard headers without loading full weight tensors. Capacity planning only needs `config.json`. Here, eight ranks illustrate a single-node allocation at CP=1. The expert-parallel degree must divide 384.

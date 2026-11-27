@@ -46,13 +46,20 @@ def distributed(device_arg, context_parallel_size=1):
 
 def create_model(checkpoint, device, dtype, seed, include_vision=False, cpu_offload=False, sparse_engram=False,
                  max_seq_len=None, block_chunk_size=None, attention_query_chunk_size=None, index_key_chunk_size=None,
-                 checkpoint_layers=None):
+                 checkpoint_layers=None, tiny_vocab_size=None, tiny_width=None):
+    if tiny_vocab_size is not None and (checkpoint is not None or tiny_vocab_size < ModelArgs.vocab_size):
+        raise ValueError(f"tiny_vocab_size requires a tiny model and at least {ModelArgs.vocab_size} entries")
+    if tiny_width is not None and checkpoint is not None:
+        raise ValueError("tiny_width requires a tiny model")
     torch.manual_seed(seed)
     saved_dtype = torch.get_default_dtype()
     try:
         torch.set_default_dtype(dtype)
-        args = (ModelArgs.tiny() if checkpoint is None else
+        args = (ModelArgs.tiny(tiny_width) if checkpoint is None else
                 ModelArgs.from_hf(json.loads((checkpoint / "config.json").read_text())))
+        if tiny_vocab_size is not None:
+            args.vocab_size = args.engram_compressed_vocab_size = tiny_vocab_size
+            args.image_token_id = tiny_vocab_size - 1
         if max_seq_len is not None:
             if max_seq_len < 2 or (checkpoint is not None and max_seq_len > args.max_seq_len):
                 raise ValueError(f"Invalid training sequence limit {max_seq_len} for this configuration")
@@ -199,7 +206,9 @@ def run(args, device):
                          block_chunk_size=getattr(args, "block_chunk_size", None),
                          attention_query_chunk_size=getattr(args, "attention_query_chunk_size", None),
                          index_key_chunk_size=getattr(args, "index_key_chunk_size", None),
-                         checkpoint_layers=getattr(args, "checkpoint_layers", None))
+                         checkpoint_layers=getattr(args, "checkpoint_layers", None),
+                         tiny_vocab_size=getattr(args, "tiny_vocab_size", None),
+                         tiny_width=getattr(args, "tiny_width", None))
     model.args.attention_qdq = args.attention_qdq
     loss_chunk_size = getattr(args, "loss_chunk_size", 128)
     params = [p for p in model.parameters() if p.requires_grad]
@@ -235,7 +244,7 @@ def run(args, device):
         if rank == 0:
             print(json.dumps({"step": step, "loss": loss.item(),
                               "targets": labels[:, 1:].ne(-100).sum().item()}), flush=True)
-        if step % args.save_every == 0 or step == args.steps:
+        if args.save_every and (step % args.save_every == 0 or step == args.steps):
             save_step(args.output, step, model, optimizer, settings)
     if args.eval_data:
         model.eval()
@@ -257,6 +266,8 @@ def main():
     source = p.add_mutually_exclusive_group(required=True)
     source.add_argument("--tiny", action="store_true")
     source.add_argument("--checkpoint", type=Path)
+    p.add_argument("--tiny-vocab-size", type=int, help="Vocabulary capacity for a randomly initialized tiny model")
+    p.add_argument("--tiny-width", type=int, help="Hidden width for the five-block tiny model (default: 32)")
     p.add_argument("--cpu-offload", action="store_true", help="Keep routed experts and Engram tables on CPU")
     p.add_argument("--context-parallel-size", type=int, default=1,
                    help="Ranks sharing a sequence; remaining parallel degree shards routed experts and Engram tables")
@@ -276,16 +287,26 @@ def main():
     p.add_argument("--loss-chunk-size", default=128, type=int,
                    help="Maximum supervised tokens projected to vocabulary logits at once")
     p.add_argument("--steps", type=int, default=1)
-    p.add_argument("--save-every", type=int, default=1000)
+    p.add_argument("--save-every", type=int, default=1000,
+                   help="Checkpoint interval in steps. Use 0 to disable all checkpoint writes.")
     p.add_argument("--optimizer", choices=["sgd", "adamw"], default="sgd")
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--seed", type=int, default=41)
     args = p.parse_args()
     args.dtype = args.dtype or ("bfloat16" if args.checkpoint else "float32")
-    if args.steps < 1 or args.save_every < 1 or not 0 < args.lr < float("inf"):
-        p.error("steps, save-every and learning rate must be positive and finite")
+    if args.steps < 1 or args.save_every < 0 or not 0 < args.lr < float("inf"):
+        p.error("steps and learning rate must be positive and finite, and save-every must be nonnegative")
     if args.checkpoint and not args.data:
         p.error("--checkpoint requires --data")
+    if args.tiny_vocab_size is not None and (not args.tiny or args.tiny_vocab_size < ModelArgs.vocab_size):
+        p.error(f"--tiny-vocab-size requires --tiny and at least {ModelArgs.vocab_size} entries")
+    if args.tiny_width is not None:
+        if not args.tiny:
+            p.error("--tiny-width requires --tiny")
+        try:
+            ModelArgs.tiny(args.tiny_width)
+        except ValueError as exc:
+            p.error(str(exc))
     if args.max_seq_len is not None and args.max_seq_len < 2:
         p.error("--max-seq-len must allow at least two tokens")
     if args.checkpoint_layers is not None and args.checkpoint_layers < 0:
