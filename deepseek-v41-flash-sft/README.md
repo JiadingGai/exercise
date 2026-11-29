@@ -59,8 +59,8 @@ torchrun --standalone --nproc-per-node=8 -m reference.train \
   --data runs/train.jsonl --eval-data runs/eval.jsonl --steps 1 --output runs/h200
 ```
 
-For custom data, pass raw `messages` records to `reference.data --source-jsonl`, or pass prepared rows such as `{"input_ids":[1,5,8],"labels":[-100,-100,8]}` to `reference.train --data`. Keep labels unshifted and mask ignored targets with `-100`.
-Omit `--limit` in `reference.data` to prepare the full train and test splits.
+For custom data, pass raw `messages` records to `reference.data --source-jsonl`, or pass prepared rows such as `{"input_ids":[1,5,8],"labels":[-100,-100,8]}` to `reference.train --data`. Keep labels unshifted and mask ignored targets with `-100`. Omit `--limit` in `reference.data` to prepare the full train and test splits.
+The trainer logs `loss = ce + weight × indexer_kl`. The project default is `--indexer-loss-weight 1`. Use `--indexer-loss-weight 0` for CE-only training or to resume a checkpoint created before indexer training. Evaluation reports next-token CE. [Indexer objective and gradients](docs/kernel-backward.md#csa2-indexer-training)
 
 To resume, keep the same data, model configuration, seed, precision, optimizer, learning rate, and parallel layout. Add `--resume runs/h200/step-00000001` and increase `--steps` to the new total.
 

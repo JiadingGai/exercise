@@ -14,7 +14,7 @@ from unittest.mock import patch
 import torch
 
 from reference.config import ModelArgs
-from reference.context_parallel import SequenceShard, parallel_groups
+from reference.context_parallel import SequenceShard, parallel_groups, sync_context_grads
 from reference.engram import NgramHashState
 from reference.model import MoE, Transformer
 from reference.train import create_model, example_loss, fixture as text_fixture, restore, run, save_step
@@ -46,7 +46,57 @@ def _train_resume(root):
     run_threaded(cp, worker)
 
 
+def _check_indexer_cp(cp):
+    from tests.context_parallel_threads import run_threaded
+
+    case = unittest.TestCase()
+    torch.set_num_threads(1)
+    torch.manual_seed(37)
+    cfg = replace(ModelArgs.tiny(), n_layers=3, compress_ratios=(1, 1, 1),
+                  kv_source_layers=(0,), index_source_layers=(0, 1), candidate_source_layer=0,
+                  engram_layer_ids=())
+    serial = Transformer(cfg)
+    ids = torch.arange(1, 35).reshape(2, 17)
+    labels = torch.full_like(ids, -100)
+    # Query 3 predicts label 4 across a CP=8/16 shard boundary. Some ranks
+    # have no supervised queries, and the last ranks can be entirely padded.
+    labels[:, [4, 13, 15]] = ids[:, [4, 13, 15]]
+    labels[1, 13] = -100
+    expected = serial.sft_loss(ids, labels, return_components=True)
+    expected[0].backward()
+    case.assertGreater(expected[2].item(), 0)
+
+    def check_rank(_rank):
+        with parallel_groups(cp):
+            model = copy.deepcopy(serial)
+            model.zero_grad(set_to_none=True)
+            # Place the Full and Reindex in distinct checkpoint groups.
+            model.args.block_chunk_size = 1
+            model.args.checkpoint_layers = 1
+            model.args.attention_query_chunk_size = 2
+            actual = model.sft_loss(ids, labels, return_components=True)
+            torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-5)
+            actual[0].backward()
+            sync_context_grads(model, torch.device("cpu"))
+            for name, p in serial.named_parameters():
+                if ".indexer." in name:
+                    case.assertGreater(p.grad.abs().max().item(), 0, name)
+                    torch.testing.assert_close(model.get_parameter(name).grad, p.grad, atol=2e-6, rtol=1e-4,
+                                               msg=lambda message: f"CP={cp} {name}\n{message}")
+
+    if cp == 1:
+        check_rank(0)
+    else:
+        run_threaded(cp, check_rank)
+
+
 class ContextTrainingTests(unittest.TestCase):
+    def test_indexer_objective_and_gradients_across_context_shards(self):
+        for size in (1, 4, 8, 16):
+            with self.subTest(size=size):
+                subprocess.run([sys.executable, "-m", "tests.test_context_training", "--indexer-cp", str(size)],
+                               check=True, timeout=90)
+
     def test_engram_history_across_context_and_image_boundaries(self):
         config = replace(ModelArgs.tiny(), block_chunk_size=3)
         hash_ngrams = NgramHashState(config)
@@ -180,9 +230,27 @@ class ContextTrainingTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "settings"):
                 restore(step, model, optimizer, dict(settings, context_parallel_size=2))
 
+    def test_pre_indexer_checkpoint_resumes_with_ce_only(self):
+        model = torch.nn.Linear(1, 1)
+        optimizer = torch.optim.SGD(model.parameters(), lr=1e-3)
+        config = json.loads(json.dumps(asdict(ModelArgs.tiny())))
+        settings = {"config": config, "context_parallel_size": 1, "loss_chunk_size": 128}
+        legacy = copy.deepcopy(settings)
+        del legacy["config"]["indexer_loss_weight"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            save_step(root, 1, model, optimizer, legacy)
+            step = root / "step-00000001"
+            with self.assertRaisesRegex(ValueError, "--indexer-loss-weight 0"):
+                restore(step, model, optimizer, settings)
+            settings["config"]["indexer_loss_weight"] = 0.0
+            self.assertEqual(restore(step, model, optimizer, settings), 1)
+
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--train-resume"]:
         _train_resume(Path(sys.argv[2]))
+    elif sys.argv[1:2] == ["--indexer-cp"]:
+        _check_indexer_cp(int(sys.argv[2]))
     else:
         unittest.main()

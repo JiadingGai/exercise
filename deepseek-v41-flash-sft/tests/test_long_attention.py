@@ -43,6 +43,50 @@ class LongAttentionTests(unittest.TestCase):
         torch.set_num_threads(1)
         self.addCleanup(torch.set_num_threads, threads)
 
+    def test_tiled_indexer_kl_offloads_each_bank_once_and_scatters_into_noncontiguous_keys(self):
+        cfg = replace(ModelArgs.tiny(), attention_query_chunk_size=3)
+        length, batch = 12, 2
+        tiled, eager = Attention(2, cfg).double(), Attention(2, replace(cfg, attention_query_chunk_size=length)).double()
+        eager.load_state_dict(tiled.state_dict())
+        x = torch.randn(batch, length, cfg.dim, dtype=torch.float64)
+        qr = torch.randn(batch, length, cfg.q_lora_rank, dtype=torch.float64)
+        angles = attention._rope_angles(cfg, 1, length, x.device)
+        kv = torch.randn(batch, 2 * length, cfg.head_dim, dtype=torch.float64)
+        # Match the CP gather's token-major strides and send multiple queries to key zero.
+        keys = torch.randn(length, batch, cfg.index_head_dim, dtype=torch.float64).transpose(0, 1).requires_grad_()
+        self.assertFalse(keys.is_contiguous())
+        routes = torch.stack((torch.zeros(length, dtype=torch.long), torch.arange(length)), dim=-1) + length
+        routes[0, 1] = -1
+        routes = routes.expand(batch, -1, -1).int()
+        mask = torch.ones(batch, length, dtype=torch.bool)
+        mask[1, ::3] = False
+        args = x, qr, angles, kv, keys, routes, mask, length, 0
+        expected = eager._indexer_loss_sum(*args)
+
+        packed = []
+        def pack(tensor):
+            packed.append(tensor.data_ptr())
+            return tensor.detach().clone()
+        with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
+            actual = tiled._indexer_loss_sum(*args)
+        for bank in (kv, keys):
+            self.assertEqual(packed.count(bank.data_ptr()), 1)
+        torch.testing.assert_close(actual, expected)
+        eager_inputs = (keys, eager.indexer.wq_b.weight, eager.indexer.weights_proj.weight)
+        tiled_inputs = (keys, tiled.indexer.wq_b.weight, tiled.indexer.weights_proj.weight)
+        expected_grads = torch.autograd.grad(expected, eager_inputs)
+        with patch.object(attention, "_selected_indexer_kl", wraps=attention._selected_indexer_kl) as tile_loss:
+            actual_grads = torch.autograd.grad(actual, tiled_inputs)
+            self.assertEqual(tile_loss.call_count, 4)
+            for call in tile_loss.call_args_list:
+                selected = call.args[3]
+                self.assertTrue(selected.is_leaf and selected.requires_grad)
+                self.assertLessEqual(selected.size(0), batch * cfg.attention_query_chunk_size)
+                self.assertEqual(selected.size(1), routes.size(-1))
+        for actual_grad, expected_grad in zip(actual_grads, expected_grads, strict=True):
+            self.assertGreater(expected_grad.abs().max().item(), 0)
+            torch.testing.assert_close(actual_grad, expected_grad, atol=1e-10, rtol=1e-9)
+
     def test_cp_bank_offsets_at_all_shard_boundaries_and_padding(self):
         # Resolve each attention index to a named source row. This also probes
         # CP=16 with shorter-than-window shards and entirely padded ranks.

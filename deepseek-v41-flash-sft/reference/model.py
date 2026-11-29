@@ -198,9 +198,16 @@ def context_shifted_loss(head, hidden, labels, chunk_size, seq):
     if not count:
         raise ValueError("No supervised next-token target")
     local_sum, _ = _supervised_sum(head, hidden, aligned, chunk_size)
+    return _context_sum(local_sum, seq) / count.to(local_sum.device)
+
+
+def _context_sum(local_sum, seq):
+    """Share the global scalar value while differentiating each CP contribution once."""
+    if seq.size == 1:
+        return local_sum
     global_sum = local_sum.detach().clone()
     dist.all_reduce(global_sum, group=seq.group)
-    return (global_sum + (local_sum - local_sum.detach())) / count.to(global_sum.device)
+    return global_sum + (local_sum - local_sum.detach())
 
 
 class Transformer(nn.Module):
@@ -226,6 +233,10 @@ class Transformer(nn.Module):
 
     def forward_hidden(self, input_ids, images=None, *, stage_output=False, seq=None):
         """Return normalized states for this rank's tokens. Compact input IDs span the full sequence."""
+        hidden, _ = self._forward_hidden(input_ids, images, stage_output, seq, None)
+        return hidden
+
+    def _forward_hidden(self, input_ids, images, stage_output, seq, indexer_query_mask):
         if input_ids.ndim != 2 or not 0 < input_ids.size(1) <= self.args.max_seq_len:
             raise ValueError(f"Expected [batch, sequence] with 1..{self.args.max_seq_len} tokens")
         seq = SequenceShard.for_length(input_ids.size(1)) if seq is None else seq
@@ -245,25 +256,50 @@ class Transformer(nn.Module):
         # All streams start identical. The release uses one-hot pre-mix on stream 0.
         pre = torch.zeros(h.shape[:-1], dtype=torch.float32, device=h.device)
         pre[..., 0] = 1
+        shared_attn = {}
+        if indexer_query_mask is not None:
+            shared_attn["indexer_query_mask"] = indexer_query_mask.to(h.device)
+            shared_attn["indexer_loss_sum"] = h.new_zeros((), dtype=torch.float32)
         long_sequence = h.size(1) > self.args.block_chunk_size
         if long_sequence and self.args.checkpoint_layers and torch.is_grad_enabled():
             from .long_context import checkpoint_blocks
-            h, pre = checkpoint_blocks(self.layers, h, pre, hashes, image_mask, self.args.checkpoint_layers, seq)
+            h, pre, indexer_sum = checkpoint_blocks(self.layers, h, pre, hashes, image_mask,
+                                                    self.args.checkpoint_layers, seq, shared_attn)
         else:
-            shared_attn = {}
             for layer in self.layers:
                 h, pre = layer(h, pre, shared_attn, hashes, image_mask, seq=seq)
+            indexer_sum = shared_attn.get("indexer_loss_sum")
         if long_sequence:
             from .long_context import final_norm
-            return final_norm(self, h, pre, self.args.block_chunk_size,
-                              output_device=h.device if stage_output else None)
-        return self.norm(hc_pre(h, pre))
+            hidden = final_norm(self, h, pre, self.args.block_chunk_size,
+                                output_device=h.device if stage_output else None)
+        else:
+            hidden = self.norm(hc_pre(h, pre))
+        return hidden, indexer_sum
 
     def forward(self, input_ids, images=None, *, seq=None):
         """Teacher-forced logits [B,local_length,V]. Trim CP padding with seq.valid_length."""
         return self.head(self.forward_hidden(input_ids, images, seq=seq))
 
-    def sft_loss(self, input_ids, labels, images=None, chunk_size=128):
+    def sft_loss(self, input_ids, labels, images=None, chunk_size=128, *,
+                 indexer_loss_weight=None, return_components=False):
+        """Masked next-token CE plus weighted indexer KL; optionally return (total, CE, mean KL)."""
+        weight = self.args.indexer_loss_weight if indexer_loss_weight is None else indexer_loss_weight
+        if not 0 <= weight < float("inf"):
+            raise ValueError("indexer_loss_weight must be finite and nonnegative")
+        if labels.shape != input_ids.shape or input_ids.ndim != 2:
+            raise ValueError("Expected input_ids and unshifted labels of the same [batch, sequence] shape")
         seq = SequenceShard.for_length(input_ids.size(1))
-        hidden = self.forward_hidden(input_ids, images, stage_output=True, seq=seq)
-        return context_shifted_loss(self.head, hidden, labels, chunk_size, seq)
+        scoring_layers = sum(layer.attn.indexer is not None and layer.attn.ratio > 0 for layer in self.layers)
+        query_mask = None
+        if weight and scoring_layers:
+            # Query t predicts label t+1, including at CP shard boundaries. Pad the final query.
+            supervised = labels[:, 1:].ne(-100)
+            query_mask = seq.slice(F.pad(supervised, (0, 1), value=False), pad_value=False)
+        hidden, indexer_sum = self._forward_hidden(input_ids, images, True, seq, query_mask)
+        ce = context_shifted_loss(self.head, hidden, labels, chunk_size, seq)
+        if indexer_sum is None:
+            return (ce, ce, ce.new_zeros(())) if return_components else ce
+        kl = _context_sum(indexer_sum.to(ce.device), seq) / (supervised.sum().to(ce.device) * scoring_layers)
+        total = ce + weight * kl
+        return (total, ce, kl) if return_components else total

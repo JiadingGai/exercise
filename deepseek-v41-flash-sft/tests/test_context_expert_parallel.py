@@ -53,7 +53,7 @@ def check_hybrid(root):
                 local_logits = model(ids)[:, :seq.valid_length]
                 torch.testing.assert_close(local_logits, seq.slice(logits)[:, :seq.valid_length],
                                            atol=2e-6, rtol=1e-5)
-            result = model.sft_loss(ids, labels, chunk_size=2)
+            result = model.sft_loss(ids, labels, chunk_size=2, indexer_loss_weight=0)
             result.backward()
             sync_context_grads(model, torch.device("cpu"))
             torch.testing.assert_close(result, loss, atol=2e-6, rtol=1e-5)

@@ -144,7 +144,8 @@ def check_step(case, oracle, seq, device, check_gradients):
     # also tests logits at masked positions without touching the SFT graph.
     with torch.no_grad():
         logits = m(oracle.ids)
-    loss = m.sft_loss(oracle.ids, oracle.labels)
+    # The released inference/autograd oracle has only the masked language objective.
+    loss = m.sft_loss(oracle.ids, oracle.labels, indexer_loss_weight=0)
     loss.backward()
     sync_context_grads(m, device)
     for handle in handles:

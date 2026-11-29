@@ -74,6 +74,8 @@ class ModelArgs:
     vision_min_pixels: int = 0
     vision_max_wh_ratio: float | None = None
     image_token_id: int = 127
+    # Reference SFT objective coefficient; zero selects language cross-entropy alone.
+    indexer_loss_weight: float = 1.0
 
     @classmethod
     def tiny(cls, width=None):

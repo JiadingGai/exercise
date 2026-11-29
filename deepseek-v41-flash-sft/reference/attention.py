@@ -6,6 +6,7 @@ per model forward. The main KV remains a differentiable tensor across layers.
 """
 
 import math
+from functools import partial
 
 import torch
 from torch import nn
@@ -175,7 +176,23 @@ def _index_scores(q, weights, keys):
         dot = torch.einsum("bqhd,bkd->bqhk", q, keys.to(q.dtype))
     else:
         dot = torch.einsum("bqhd,bqkd->bqhk", q, keys.to(q.dtype))
-    return dot.relu_().mul_(weights.unsqueeze(-1)).sum(dim=2)
+    activated = dot.relu_()
+    if torch.is_grad_enabled():
+        # ReLU backward needs its positive mask even when a learned head weight is negative.
+        return (activated * weights.unsqueeze(-1)).sum(dim=2)
+    return activated.mul_(weights.unsqueeze(-1)).sum(dim=2)
+
+
+def _index_query_and_weights(x, qr, angles, wq_b, weights_proj, cfg):
+    q = F.linear(qr, wq_b).unflatten(-1, (cfg.index_n_heads, cfg.index_head_dim))
+    q = apply_rotary_emb(q, angles)
+    if cfg.attention_qdq:
+        q = attention_qdq(q, "index")
+    # BF16 dot products, head weights and reductions preserve ties in the released ranking.
+    if q.dtype != torch.bfloat16:
+        q = _accum(q)
+    weights = F.linear(x, weights_proj).to(q.dtype) * (cfg.index_head_dim**-0.5 * cfg.index_n_heads**-0.5)
+    return q, weights
 
 
 class Indexer(nn.Module):
@@ -191,15 +208,7 @@ class Indexer(nn.Module):
 
     def _score_rows(self, x, qr, angles, keys, query_start, candidates):
         cfg = self.config
-        q = self.wq_b(qr).unflatten(-1, (cfg.index_n_heads, cfg.index_head_dim))
-        q = apply_rotary_emb(q, angles)
-        if cfg.attention_qdq:
-            q = attention_qdq(q, "index")
-        # A BF16 index dot, head weight and reduction preserve the released
-        # ranking, including ties introduced by its rounding.
-        if q.dtype != torch.bfloat16:
-            q = _accum(q)
-        weights = self.weights_proj(x).to(q.dtype) * (cfg.index_head_dim**-0.5 * cfg.index_n_heads**-0.5)
+        q, weights = _index_query_and_weights(x, qr, angles, self.wq_b.weight, self.weights_proj.weight, cfg)
         batch, width = x.shape[:2]
         key_count = keys.size(1)
         ratio = cfg.compress_ratios[self.layer_id]
@@ -242,7 +251,7 @@ class Indexer(nn.Module):
 
     @torch.no_grad()
     def forward(self, x, qr, angles, shared_attn, seq=None):
-        # Language loss uses integer routing decisions; there is no indexer loss.
+        # Routing stays discrete. SFT scores the selected entries again for its auxiliary loss.
         cfg = self.config
         keys = shared_attn["index_k"]
         length = x.size(1)
@@ -378,6 +387,93 @@ def _project_in_chunks(project, x, angles, chunk):
     return tuple(torch.cat(outputs, dim=1) for outputs in zip(*parts, strict=True))
 
 
+def _indexer_training_tiles(x, qr, angles, kv, global_ids, mask, wq_b, sink, cfg, total_length, query_start):
+    """Yield supervised queries, their selected main rows and their detached main-attention targets."""
+    for start in range(0, x.size(1), cfg.attention_query_chunk_size):
+        stop = min(start + cfg.attention_query_chunk_size, x.size(1))
+        routes = global_ids[:, start:stop]
+        rows, offsets = torch.where(mask[:, start:stop] & ((routes >= 0).sum(-1) > 1))
+        if not rows.numel():
+            continue
+        positions = offsets + start
+        main_ids = routes[rows, offsets] - total_length
+        indices = _tile_indices(global_ids, start, stop, total_length, cfg.window_size, query_start)[rows, offsets]
+        tile_qr, freqs = qr[rows, positions], angles[positions]
+        with torch.no_grad():
+            query = F.linear(tile_qr, wq_b).unflatten(-1, (cfg.n_heads, cfg.head_dim))
+            query = apply_rotary_emb(query.unsqueeze(0), freqs)[0]
+            values = kv[rows[:, None], indices.clamp_min(0).long()]
+            logits = (_accum(query) @ _accum(values).transpose(1, 2)) * cfg.head_dim**-0.5
+            logits.masked_fill_(indices[:, None, :] < 0, -torch.inf)
+            # Retain each head's relative attention mass on main entries when aggregating heads.
+            log_z = torch.logaddexp(logits.logsumexp(-1), sink)
+            log_target = (logits[..., -main_ids.size(1):] - log_z.unsqueeze(-1)).logsumexp(1).log_softmax(-1)
+            del values, logits, query
+        yield rows, main_ids, log_target, x[rows, positions], tile_qr, freqs
+
+
+def _selected_indexer_kl(tile_x, tile_qr, freqs, selected_keys, main_ids, log_target, wq_b, weights_proj, cfg):
+    q, weights = _index_query_and_weights(tile_x.unsqueeze(0), tile_qr.unsqueeze(0), freqs, wq_b, weights_proj, cfg)
+    scores = _accum(_index_scores(q, weights, selected_keys.unsqueeze(0))[0])
+    invalid = main_ids < 0
+    log_student = scores.masked_fill(invalid, -torch.inf).log_softmax(-1)
+    return (log_target.exp() * (log_target.masked_fill(invalid, 0) - log_student.masked_fill(invalid, 0))).sum()
+
+
+def _indexer_kl_sum(x, qr, angles, kv, keys, global_ids, mask, main_wq, sink, index_wq,
+                    weights_proj, cfg, total_length, query_start):
+    loss = _accum(keys[:, :0]).sum()
+    for rows, ids, target, tile_x, tile_qr, freqs in _indexer_training_tiles(
+            x, qr, angles, kv, global_ids, mask, main_wq, sink, cfg, total_length, query_start):
+        selected_keys = keys[rows[:, None], ids.clamp_min(0).long()]
+        loss = loss + _selected_indexer_kl(tile_x, tile_qr, freqs, selected_keys, ids, target,
+                                           index_wq, weights_proj, cfg)
+    return loss
+
+
+class _ChunkedIndexerKL(torch.autograd.Function):
+    """Save each full bank once for offload and accumulate selected-key gradients in one buffer."""
+    @staticmethod
+    def forward(ctx, x, qr, angles, kv, keys, global_ids, mask, main_wq, sink, index_wq,
+                weights_proj, cfg, total_length, query_start):
+        ctx.save_for_backward(x, qr, angles, kv, keys, global_ids, mask, main_wq, sink, index_wq, weights_proj)
+        ctx.layout = (cfg, total_length, query_start)
+        return _indexer_kl_sum(x, qr, angles, kv, keys, global_ids, mask, main_wq, sink, index_wq,
+                               weights_proj, cfg, total_length, query_start)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_loss):
+        x, qr, angles, kv, keys, global_ids, mask, main_wq, sink, index_wq, weights_proj = ctx.saved_tensors
+        cfg, total_length, query_start = ctx.layout
+        accum_dtype = torch.promote_types(keys.dtype, torch.float32)
+        # CP can gather a token-major bank and expose it as a transposed [B,M,D] view.
+        # A contiguous gradient bank lets flattened index_add_ always update its storage.
+        grad_keys = torch.zeros(keys.shape, dtype=accum_dtype, device=keys.device)
+        params = [p.detach().requires_grad_() for p in (index_wq, weights_proj)]
+        grad_params = None
+        for rows, ids, target, tile_x, tile_qr, freqs in _indexer_training_tiles(
+                x, qr, angles, kv, global_ids, mask, main_wq, sink, cfg, total_length, query_start):
+            key_rows = ids.clamp_min(0).long()
+            # Gather outside autograd. Autograd sees only this tile's keys, while repeated rows
+            # across queries, tiles and examples accumulate into the owning shared indexer K.
+            selected_keys = keys[rows[:, None], key_rows].detach().requires_grad_()
+            with torch.enable_grad():
+                loss = _selected_indexer_kl(tile_x, tile_qr, freqs, selected_keys, ids, target, *params, cfg)
+                dk, *dp = torch.autograd.grad(loss, (selected_keys, *params), grad_loss)
+            flat_rows = (rows[:, None] * keys.size(1) + key_rows).reshape(-1)
+            grad_keys.flatten(0, 1).index_add_(0, flat_rows, dk.reshape(-1, keys.size(-1)).to(accum_dtype))
+            if grad_params is None:
+                grad_params = [torch.zeros_like(p, dtype=accum_dtype) for p in params]
+            for dest, update in zip(grad_params, dp):
+                dest.add_(update)
+        # Preserve the CP key-gather backward even on a rank with zero eligible queries.
+        weight_grads = (None, None) if grad_params is None else tuple(
+            grad.to(p.dtype) for grad, p in zip(grad_params, params))
+        return (None, None, None, None, grad_keys.to(keys.dtype), None, None, None, None,
+                *weight_grads, None, None, None)
+
+
 class Attention(nn.Module):
     """One CSA2 (or SWA-only) layer. Weight names follow inference/model.py."""
     def __init__(self, layer_id, config):
@@ -404,18 +500,26 @@ class Attention(nn.Module):
             kv = attention_qdq(kv, "fp8")
         return qr, kv
 
-    def _main_and_index_k(self, x, angles):
+    def _main_and_index_k(self, x, angles, *, train_indexer):
         latent = self.compressor(x)
         group_angles = angles[::self.ratio]
         # The indexer consumes latent before main KV receives RoPE.
-        with torch.no_grad():
-            index_k = self.indexer.k_norm(self.indexer.wk(latent))
+        with torch.set_grad_enabled(torch.is_grad_enabled() and train_indexer):
+            index_k = self.indexer.k_norm(self.indexer.wk(latent.detach()))
             index_k = apply_rotary_emb(index_k, group_angles)
         main_kv = apply_rotary_emb(latent, group_angles)
         if self.config.attention_qdq:
             index_k = attention_qdq(index_k, "index")
             main_kv = attention_qdq(main_kv, "main_kv")
         return main_kv, index_k
+
+    def _indexer_loss_sum(self, x, qr, angles, kv, keys, global_ids, mask, total_length, query_start):
+        # Differentiate only indexer K, query projection and head weights.
+        compute = _ChunkedIndexerKL.apply if x.size(1) > self.config.attention_query_chunk_size else _indexer_kl_sum
+        return compute(x.detach(), qr.detach(), angles, kv.detach(), keys, global_ids, mask,
+                       self.wq_b.weight.detach(), self.attn_sink.detach(),
+                       self.indexer.wq_b.weight, self.indexer.weights_proj.weight,
+                       self.config, total_length, query_start)
 
     def forward(self, x, shared_attn, seq=None):
         cfg = self.config
@@ -432,12 +536,13 @@ class Attention(nn.Module):
             kv = torch.cat((left_halo(kv, cfg.window_size - 1, seq), kv), dim=1)
         global_ids = torch.empty((x.size(0), length, 0), dtype=torch.int32, device=x.device)
         if self.ratio and total_length >= self.ratio:
+            train_indexer = "indexer_query_mask" in shared_attn
             if self.compressor is not None:
                 # Align tiles to complete compressor groups including at an odd tail.
                 used = length - length % self.ratio
                 chunk = max(1, cfg.block_chunk_size // self.ratio) * self.ratio
                 main, keys = _project_in_chunks(
-                    self._main_and_index_k, x[:, :used], angles[:used], chunk)
+                    partial(self._main_and_index_k, train_indexer=train_indexer), x[:, :used], angles[:used], chunk)
                 if distributed:
                     # Trim before Top-K: extra columns can change tie selection.
                     # The gather's backward returns all consumer contributions
@@ -450,6 +555,10 @@ class Attention(nn.Module):
                 shared_attn["topk_idxs"] = self.indexer(x, qr, angles, shared_attn, seq)
             global_ids = shared_attn["topk_idxs"]
             kv = torch.cat((kv, shared_attn["compress_kv"]), dim=1)
+            if train_indexer and self.indexer is not None:
+                loss = self._indexer_loss_sum(x, qr, angles, kv, shared_attn["index_k"], global_ids,
+                                              shared_attn["indexer_query_mask"], total_length, query_start)
+                shared_attn["indexer_loss_sum"] = shared_attn["indexer_loss_sum"] + loss
 
         if length > cfg.attention_query_chunk_size:
             return _ChunkedAttention.apply(qr, kv, global_ids, angles, self.attn_sink,

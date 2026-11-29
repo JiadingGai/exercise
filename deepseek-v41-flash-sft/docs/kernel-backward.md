@@ -30,15 +30,29 @@ The local implementations and tests are [CSA2 and mHC](../reference/attention.py
 | Path | Training behavior |
 | --- | --- |
 | Compressor, RoPE, projections, norms, grouped output | Ordinary differentiable tensor operations. Indexer K is built from the pre-RoPE latent. Main KV remains attached and receives gradients from later Reindex and Reuse consumers. |
-| CSA2 indexer | With language-model cross-entropy alone, gradients reach the selected KV values. Integer Top-K and candidate masks provide no gradient into indexer-only parameters through that selection. Optimizing the scorer requires a separate specified loss or routing surrogate. |
+| CSA2 indexer | Hard Top-K positions select entries in the forward pass. An auxiliary attention-distillation loss trains the Full and Reindex scorers and the Full layer’s shared indexer-key projection. See [CSA2 indexer training](#csa2-indexer-training). |
 | MoE router and Engram | Gather and scatter-add preserve gradients for selected experts, selected router weights, and looked-up embedding rows. Integer expert IDs, hashes, and selection-only correction biases have no gradient from the discrete decisions. Dequantized Engram weights are trainable. The GPU offload path can also accumulate sparse duplicate-row gradients on the CPU for SGD. |
 | Vision | ViT attention and the projector use standard differentiable PyTorch operations in the optional image path. Integer image slots and image preprocessing select inputs. The released `encode_image` convenience function runs under inference mode. |
 | Parallel communication | The reference reduces gradients across expert owners where required and preserves one logical loss across ranks. The GPU implementations still need end-to-end tests of repeated-index accumulation, rank-local shards and collective ordering on the target cluster. |
-| DSpark | The text/image backbone SFT objective ends at next-token loss. DSpark uses extra draft stages and objectives. The paper describes blocking its objective’s gradient into the backbone. Training those stages would require their own objectives and checks. |
+| DSpark | This SFT path trains the text/image backbone and its CSA2 indexers. DSpark uses extra draft stages and objectives. The paper describes blocking its objective’s gradient into the backbone. Training those stages would require their own objectives and checks. |
 
 Sources for the remaining paths are the [released model](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/inference/model.py), [released vision code](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/inference/vision.py), and [DSpark training description](https://arxiv.org/html/2609.19969v1#S2.SS4.SSS3).
 
+## CSA2 indexer training
+
+DeepSeek-V4.1-Flash specifies hard Top-K selection, candidate-restricted Reindex and gradient aggregation for shared indexer parameters. The source for the loss itself is DeepSeek-V3.2’s sparse continued pre-training objective in Eq. 4. It trains the indexer to match main attention on the selected entries by minimizing `KL(attention || indexer)`, with separate gradients for the indexer and the backbone. Applying this objective to CSA2 during SFT is a project choice. [CSA2 routing](https://arxiv.org/html/2609.19969v1#S2.SS3) · [Shared indexer training](https://arxiv.org/html/2609.19969v1#S3.SS1.SSS2) · [DeepSeek-V3.2 §2.1.1](https://arxiv.org/html/2512.02556v1#S2.SS1.SSS1)
+
+This reference adapts Eq. 4 to CSA2. For each Full or Reindex query, use the hard-selected, causally valid main KV entries. The detached teacher uses each head’s attention probabilities, including local SWA entries and the sink in its softmax denominator. Sum the probabilities on the selected main KV entries across heads, then normalize that sum over the selected entries. The student uses a softmax over the indexer scores for those same entries. Zero or one valid entry contributes zero KL. Reuse layers consume the preceding selection.
+
+The student detaches the backbone inputs to its query and key projections. Reindex sends gradients through shared indexer K to the Full layer’s key projection and normalization. Next-token cross-entropy trains the main attention and compressor, including contributions from later layers using the shared main KV.
+
+For sequences spanning multiple query tiles, the auxiliary backward saves each KV bank once per scoring layer. During replay it gathers only the selected rows for a tile and accumulates repeated indexer-key gradients into one buffer, in FP32 for BF16 training. The same saved tensors are eligible for CPU offload. [Tiled attention tests](../tests/test_long_attention.py)
+
+For SFT we average KL over the query positions with a supervised next-token label and the configured index-producing layers. The trainer adds this mean to next-token cross-entropy with project default `--indexer-loss-weight 1`. Use `--indexer-loss-weight 0` for cross-entropy alone.
+
 ## Evidence and remaining GPU validation
+
+The [SFT gradient coverage audit](sft-gradient-coverage.md) enumerates the trainable tensors and verifies optimizer updates on a reduced-width 40-block multimodal model.
 
 CPU tests compare every sparse-attention input gradient against independent dense masked attention, check the source compressor derivative by finite differences across a Reuse block, and run FP64 Jacobian checks for the mHC coefficient predictor. Quantization tests check midpoint rounding, group scale choices, the specified identity STE, and gradient flow through shared quantized KV. Finite differences should be used away from hard routing boundaries for the smooth floating graph. An STE is tested against its declared surrogate rather than a finite difference of a staircase. [Attention tests](../tests/test_attention.py) · [Quantization tests](../tests/test_attention_quant.py)
 

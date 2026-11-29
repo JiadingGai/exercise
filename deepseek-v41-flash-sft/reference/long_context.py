@@ -78,12 +78,14 @@ def _block_group(h, pre, hashes, image_mask, *carried, layers, keys, final, seq)
             # Reused banks and index tensors keep one copy across boundaries.
             # New banks keep their autograd edge through the optional host copy.
             outgoing[k] = incoming[k] if value is initial.get(k) else value.to(h.device)
+    elif "indexer_loss_sum" in shared_attn:
+        # Keep the scoring graph even when the final group can discard all KV and routing state.
+        outgoing["indexer_loss_sum"] = shared_attn["indexer_loss_sum"]
     return h, pre, outgoing
 
 
-def checkpoint_blocks(layers, h, pre, hashes, image_mask, group_size, seq=None):
+def checkpoint_blocks(layers, h, pre, hashes, image_mask, group_size, seq, shared):
     """Save group boundaries and replay intervening blocks for their gradients."""
-    shared = {}
     if getattr(layers[0], "offload_residual", False):
         # Only one copy of the embedding is needed at the initial boundary.
         if h.stride(2) == 0:
@@ -101,7 +103,7 @@ def checkpoint_blocks(layers, h, pre, hashes, image_mask, group_size, seq=None):
                       final=stop == len(layers), seq=seq)
         h, pre, shared = checkpoint(run, h, pre, hashes, image_mask, *shared.values(),
                                     use_reentrant=False, preserve_rng_state=False, early_stop=False)
-    return h, pre
+    return h, pre, shared.get("indexer_loss_sum")
 
 
 def final_norm(model, h, pre, chunk_size, *, output_device=None):

@@ -46,7 +46,7 @@ def distributed(device_arg, context_parallel_size=1):
 
 def create_model(checkpoint, device, dtype, seed, include_vision=False, cpu_offload=False, sparse_engram=False,
                  max_seq_len=None, block_chunk_size=None, attention_query_chunk_size=None, index_key_chunk_size=None,
-                 checkpoint_layers=None, tiny_vocab_size=None, tiny_width=None):
+                 checkpoint_layers=None, tiny_vocab_size=None, tiny_width=None, indexer_loss_weight=None):
     if tiny_vocab_size is not None and (checkpoint is not None or tiny_vocab_size < ModelArgs.vocab_size):
         raise ValueError(f"tiny_vocab_size requires a tiny model and at least {ModelArgs.vocab_size} entries")
     if tiny_width is not None and checkpoint is not None:
@@ -57,6 +57,10 @@ def create_model(checkpoint, device, dtype, seed, include_vision=False, cpu_offl
         torch.set_default_dtype(dtype)
         args = (ModelArgs.tiny(tiny_width) if checkpoint is None else
                 ModelArgs.from_hf(json.loads((checkpoint / "config.json").read_text())))
+        if indexer_loss_weight is not None:
+            if not 0 <= indexer_loss_weight < float("inf"):
+                raise ValueError("indexer_loss_weight must be finite and nonnegative")
+            args.indexer_loss_weight = indexer_loss_weight
         if tiny_vocab_size is not None:
             args.vocab_size = args.engram_compressed_vocab_size = tiny_vocab_size
             args.image_token_id = tiny_vocab_size - 1
@@ -171,6 +175,11 @@ def restore(stepdir, model, optimizer, settings):
     saved.setdefault("context_parallel_size", 1)
     for key in ("block_chunk_size", "attention_query_chunk_size", "index_key_chunk_size", "checkpoint_layers"):
         saved["config"].setdefault(key, getattr(ModelArgs, key))
+    if "indexer_loss_weight" not in saved["config"]:
+        if settings["config"]["indexer_loss_weight"] != 0:
+            raise ValueError("This checkpoint predates indexer training. Resume its CE-only objective "
+                             "with --indexer-loss-weight 0.")
+        saved["config"]["indexer_loss_weight"] = 0.0
     if saved != settings:
         raise ValueError("Checkpoint training settings or data differ from the current run")
     rank, _ = rank_world()
@@ -183,7 +192,7 @@ def restore(stepdir, model, optimizer, settings):
     return manifest["step"]
 
 
-def example_loss(model, row, device, loss_chunk_size=128):
+def example_loss(model, row, device, loss_chunk_size=128, *, indexer_loss_weight=None, return_components=False):
     inputs, labels = example_tensors(row, device)
     spans = row.get("images")
     images = None
@@ -192,7 +201,9 @@ def example_loss(model, row, device, loss_chunk_size=128):
             raise ValueError("Prepared row contains image spans. Train with --vision.")
         from .image_data import deserialize_image
         images = [[deserialize_image(item) for item in spans]]
-    return model.sft_loss(inputs, labels, images=images, chunk_size=loss_chunk_size), labels
+    loss = model.sft_loss(inputs, labels, images=images, chunk_size=loss_chunk_size,
+                          indexer_loss_weight=indexer_loss_weight, return_components=return_components)
+    return loss, labels
 
 
 def run(args, device):
@@ -208,7 +219,8 @@ def run(args, device):
                          index_key_chunk_size=getattr(args, "index_key_chunk_size", None),
                          checkpoint_layers=getattr(args, "checkpoint_layers", None),
                          tiny_vocab_size=getattr(args, "tiny_vocab_size", None),
-                         tiny_width=getattr(args, "tiny_width", None))
+                         tiny_width=getattr(args, "tiny_width", None),
+                         indexer_loss_weight=getattr(args, "indexer_loss_weight", None))
     model.args.attention_qdq = args.attention_qdq
     loss_chunk_size = getattr(args, "loss_chunk_size", 128)
     params = [p for p in model.parameters() if p.requires_grad]
@@ -235,14 +247,15 @@ def run(args, device):
         model.train()
         optimizer.zero_grad(set_to_none=True)
         with forward_context(args.cpu_offload, device):
-            loss, labels = example_loss(model, next(rows), device, loss_chunk_size)
+            (loss, ce, indexer_kl), labels = example_loss(model, next(rows), device, loss_chunk_size,
+                                                         return_components=True)
         if not torch.isfinite(loss):
             raise FloatingPointError(f"Nonfinite loss at step {step}")
         loss.backward()
         sync_context_grads(model, device)
         optimizer.step()
         if rank == 0:
-            print(json.dumps({"step": step, "loss": loss.item(),
+            print(json.dumps({"step": step, "loss": loss.item(), "ce": ce.item(), "indexer_kl": indexer_kl.item(),
                               "targets": labels[:, 1:].ne(-100).sum().item()}), flush=True)
         if args.save_every and (step % args.save_every == 0 or step == args.steps):
             save_step(args.output, step, model, optimizer, settings)
@@ -251,7 +264,8 @@ def run(args, device):
         total, tokens = 0.0, 0
         with torch.no_grad():
             for row in records(args.eval_data):
-                loss, labels = example_loss(model, validated(row, model.args.vocab_size), device, loss_chunk_size)
+                loss, labels = example_loss(model, validated(row, model.args.vocab_size), device,
+                                            loss_chunk_size, indexer_loss_weight=0.0)
                 n = int(labels[:, 1:].ne(-100).sum())
                 total += loss.item() * n
                 tokens += n
@@ -273,6 +287,8 @@ def main():
                    help="Ranks sharing a sequence; remaining parallel degree shards routed experts and Engram tables")
     p.add_argument("--vision", action="store_true", help="Load the vision tower and train on prepared image spans")
     p.add_argument("--attention-qdq", action="store_true", help="Emulate attention cache rounding with a straight-through gradient")
+    p.add_argument("--indexer-loss-weight", type=float, default=ModelArgs.indexer_loss_weight,
+                   help="Weight on the CSA2 indexer KL in SFT (default: 1.0; 0 trains with CE alone)")
     p.add_argument("--data", type=Path)
     p.add_argument("--eval-data", type=Path)
     p.add_argument("--resume", type=Path)
@@ -311,6 +327,8 @@ def main():
         p.error("--max-seq-len must allow at least two tokens")
     if args.checkpoint_layers is not None and args.checkpoint_layers < 0:
         p.error("--checkpoint-layers must be nonnegative")
+    if not 0 <= args.indexer_loss_weight < float("inf"):
+        p.error("--indexer-loss-weight must be finite and nonnegative")
     if any(value is not None and value < 1 for value in
            (args.block_chunk_size, args.attention_query_chunk_size, args.index_key_chunk_size, args.loss_chunk_size)):
         p.error("Chunk sizes must be positive")
